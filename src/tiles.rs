@@ -159,8 +159,8 @@ impl TileDictionary {
     ///
     /// Call exactly once per template — not once per read — since both mates
     /// share a QNAME and therefore a tile. Errors if `name` does not match the
-    /// chosen format: the user named that format, so a name that does not fit it
-    /// means the wrong one was chosen or the data is not what it claims to be.
+    /// format: a name that does not fit it means the wrong format was chosen or
+    /// the data is not what it claims to be.
     pub(crate) fn observe(&mut self, library: u32, name: &[u8]) -> Result<u32> {
         let location = self.format.extract(name).ok_or_else(|| self.format.parse_error(name))?;
         let id = self.intern(library, location)?;
@@ -385,6 +385,17 @@ pub(crate) struct SequencingUnitStats {
     pub sequencing_duplicates: u64,
 }
 
+/// What [`TileSpiller::observe_pair`] did with a pair.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PairSpill {
+    /// The pair's tile was recorded.
+    Spilled,
+    /// The first pair's read name does not fit the default format, so this input
+    /// cannot be split. A warning has been logged; the caller should drop the
+    /// spiller and carry on as if the split had been turned off.
+    Abandoned,
+}
+
 /// Streams every pair-template's `(signature, tile)` to disk, then reassembles
 /// duplicate groups from it to split duplicates into sequencing and library
 /// components.
@@ -401,6 +412,9 @@ pub(crate) struct SequencingUnitStats {
 pub(crate) struct TileSpiller {
     /// Interns triples and accumulates the tile shares the correction needs.
     dictionary: TileDictionary,
+    /// True when the user did not name a `--read-name-format`, which lets
+    /// [`Self::observe_pair`] abandon the split on input the default cannot parse.
+    format_was_defaulted: bool,
     /// One append-only buffered file per bucket. Emptied by
     /// [`TileSpiller::finish_spill`], which must run before the buckets are read.
     buckets: Vec<SpillBucket>,
@@ -408,7 +422,8 @@ pub(crate) struct TileSpiller {
     dir: TempDir,
     /// `buckets.len()`, cached as a `u32` for the hot-path modulo.
     bucket_count: u32,
-    /// Records appended so far, for reporting how much temp space was used.
+    /// Records appended so far, for reporting how much temp space was used and so
+    /// [`Self::observe_pair`] can tell the first pair from the rest.
     spilled: u64,
     /// zstd level the bucket files were written with; `None` means raw records.
     /// Retained only so the post-pass knows *whether* to decode — zstd recovers the
@@ -420,11 +435,12 @@ impl TileSpiller {
     /// Create a spiller writing bucket files under `tmp_dir` (the system temp
     /// directory when `None`).
     ///
-    /// `buckets` is clamped to what the process's descriptor limit allows.
-    /// `bin_count` is validated here so the hot path can narrow a cell index to
-    /// `u32` without a per-template check.
+    /// `format` is the user's `--read-name-format`, or `None` if they named none,
+    /// in which case the default layout is used. `buckets` is clamped to what the
+    /// process's descriptor limit allows. `bin_count` is validated here so the hot
+    /// path can narrow a cell index to `u32` without a per-template check.
     pub(crate) fn new(
-        format: ReadNameFormat,
+        format: Option<ReadNameFormat>,
         bin_count: u32,
         buckets: u32,
         tmp_dir: Option<&Path>,
@@ -454,7 +470,8 @@ impl TileSpiller {
         }
 
         Ok(Self {
-            dictionary: TileDictionary::new(format),
+            format_was_defaulted: format.is_none(),
+            dictionary: TileDictionary::new(format.unwrap_or_default()),
             buckets: writers,
             dir,
             bucket_count,
@@ -474,10 +491,33 @@ impl TileSpiller {
     /// A failed write is a hard error rather than a silently dropped metric: if
     /// the temp volume is full there is a good chance the output volume is too,
     /// and the user should hear about it while they can still act.
-    pub(crate) fn observe_pair(&mut self, library: u32, name: &[u8], slot: PairSlot) -> Result<()> {
-        // The split is on by default, so a read name it cannot parse stops a run
-        // the user may not have realised was doing this work at all. The error has
-        // to name both ways forward.
+    ///
+    /// A read name the format cannot parse is also a hard error, with one
+    /// exception: under the default format, if the *first* pair's name does not
+    /// parse, this logs a warning and returns [`PairSpill::Abandoned`].
+    pub(crate) fn observe_pair(
+        &mut self,
+        library: u32,
+        name: &[u8],
+        slot: PairSlot,
+    ) -> Result<PairSpill> {
+        // Names rewritten by SRA/ENA (`SRR8145390.1`) meet the default format
+        // without the user having chosen it, so this skips the split with a warning
+        // rather than failing. Judging only the first pair keeps names that stop
+        // parsing partway fatal: that is two platforms' data merged, and a split of
+        // the parseable part would silently describe only some of the file.
+        if self.spilled == 0
+            && self.format_was_defaulted
+            && self.dictionary.format.extract(name).is_none()
+        {
+            log::warn!(
+                "{}, so duplicates will not be split into sequencing and library components. \
+                 Pass --read-name-format to name this platform's read-name layout, or \
+                 --sequencing-duplicate-detection off to skip the split without this warning.",
+                self.dictionary.format.parse_error(name)
+            );
+            return Ok(PairSpill::Abandoned);
+        }
         let id = self.dictionary.observe(library, name).context(
             "cannot split sequencing from library duplicates. Pass --read-name-format to name \
              this platform's read-name layout, or --sequencing-duplicate-detection off to skip the split",
@@ -497,7 +537,7 @@ impl TileSpiller {
         }
         bucket.buf.extend_from_slice(&record.to_bytes());
         self.spilled += 1;
-        Ok(())
+        Ok(PairSpill::Spilled)
     }
 
     /// Rebuild duplicate groups from the spill and decompose them.
@@ -1312,7 +1352,7 @@ mod tests {
     /// A spiller over the colon-delimited layout, writing under a temp dir.
     fn spiller() -> TileSpiller {
         TileSpiller::new(
-            "illumina".parse().expect("illumina is a valid format"),
+            Some("illumina".parse().expect("illumina is a valid format")),
             TEST_BIN_COUNT,
             DEFAULT_SPILL_BUCKETS,
             None,
@@ -1573,7 +1613,7 @@ mod tests {
     }
 
     #[test]
-    fn an_unparseable_read_name_fails_the_spill_rather_than_being_skipped() {
+    fn an_unparseable_read_name_fails_the_spill_under_a_named_format() {
         let mut spiller = spiller();
         let err = spiller
             .observe_pair(0, b"SRR1234567.1", PairSlot { off: 1, sig: 1 })
@@ -1583,6 +1623,37 @@ mod tests {
         let message = format!("{err:#}");
         assert!(message.contains("SRR1234567.1"), "{message}");
         assert!(message.contains("--sequencing-duplicate-detection off"), "{message}");
+    }
+
+    /// A spiller under the default format, as when no `--read-name-format` is given.
+    fn defaulted_spiller() -> TileSpiller {
+        TileSpiller::new(None, TEST_BIN_COUNT, DEFAULT_SPILL_BUCKETS, None, None)
+            .expect("spiller opens")
+    }
+
+    #[test]
+    fn a_defaulted_format_abandons_the_split_when_the_first_name_does_not_parse() {
+        let outcome = defaulted_spiller()
+            .observe_pair(0, b"SRR1234567.1", PairSlot { off: 1, sig: 1 })
+            .expect("not an error under the default format");
+        assert_eq!(outcome, PairSpill::Abandoned);
+    }
+
+    #[test]
+    fn a_defaulted_format_spills_names_it_can_parse() {
+        let outcome = defaulted_spiller()
+            .observe_pair(0, &name("FC", 1, 1101), PairSlot { off: 1, sig: 1 })
+            .expect("observation succeeds");
+        assert_eq!(outcome, PairSpill::Spilled);
+    }
+
+    #[test]
+    fn a_defaulted_format_still_fails_when_names_stop_parsing_partway() {
+        let mut spiller = defaulted_spiller();
+        observe(&mut spiller, 1, 1, 1101);
+        spiller
+            .observe_pair(0, b"SRR1234567.1", PairSlot { off: 2, sig: 2 })
+            .expect_err("a mid-file format change must not pass silently");
     }
 
     #[test]
@@ -1608,7 +1679,7 @@ mod tests {
         let mut results = Vec::new();
         for buckets in [1, 2, 16, 64] {
             let mut spiller = TileSpiller::new(
-                "illumina".parse().expect("valid format"),
+                Some("illumina".parse().expect("valid format")),
                 TEST_BIN_COUNT,
                 buckets,
                 None,
@@ -1640,7 +1711,7 @@ mod tests {
     /// A spiller over the default bucket count, compressing at `level`.
     fn spiller_with_level(level: Option<i32>) -> TileSpiller {
         TileSpiller::new(
-            "illumina".parse().expect("valid format"),
+            Some("illumina".parse().expect("valid format")),
             TEST_BIN_COUNT,
             DEFAULT_SPILL_BUCKETS,
             None,
@@ -1652,7 +1723,7 @@ mod tests {
     /// Round-trip a busy spill at `level` and return the decomposition.
     fn round_trip_at_level(level: Option<i32>) -> Decomposition {
         let mut spiller = TileSpiller::new(
-            "illumina".parse().expect("valid format"),
+            Some("illumina".parse().expect("valid format")),
             TEST_BIN_COUNT,
             BUSY_STREAM_BUCKETS,
             None,
@@ -1685,7 +1756,7 @@ mod tests {
     #[test]
     fn zstd_shrinks_a_busy_spill_below_its_logical_size() {
         let mut spiller = TileSpiller::new(
-            "illumina".parse().expect("valid format"),
+            Some("illumina".parse().expect("valid format")),
             TEST_BIN_COUNT,
             BUSY_STREAM_BUCKETS,
             None,

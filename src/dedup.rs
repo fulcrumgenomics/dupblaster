@@ -26,7 +26,7 @@ use crate::sig::{
     BinIndex, FragmentDupTable, FragmentSlot, MethylationMode, PairDupTable, SingleEndStrategy,
     five_prime_aligned_pos, orphan_pos_override, single_end_slot,
 };
-use crate::tiles::TileSpiller;
+use crate::tiles::{PairSpill, TileSpiller};
 
 // ── SAM flag constants ──────────────────────────────────────────────────────
 
@@ -342,8 +342,9 @@ pub struct RecordProcessor {
     /// memory.
     counts: Option<Vec<CountsMap>>,
     /// Spills every pair's `(signature, tile)` so duplicates can be split into
-    /// sequencing and library components after the output is closed. `Some` only
-    /// unless `--sequencing-duplicate-detection off` was given; attached by
+    /// sequencing and library components after the output is closed. `Some`
+    /// unless `--sequencing-duplicate-detection off` was given or the read names
+    /// do not fit the default format (see [`TileSpiller::observe_pair`]); attached by
     /// [`Self::attach_tile_spiller`] because it needs `bin_count`, which is not
     /// known until the bins are built.
     tiles: Option<TileSpiller>,
@@ -708,8 +709,12 @@ impl RecordProcessor {
         // Spill this pair's signature and tile for the sequencing-vs-library
         // split. Reuses the same `slot`, so a spilled group is exactly a dedup
         // group. Pairs only — orphans are neither spilled nor decomposed.
-        if let Some(tiles) = self.tiles.as_mut() {
-            tiles.observe_pair(lib, block[first].read_name(), slot)?;
+        if let Some(tiles) = self.tiles.as_mut()
+            && tiles.observe_pair(lib, block[first].read_name(), slot)? == PairSpill::Abandoned
+        {
+            // Dropping the spiller removes its temp files, and the run finishes
+            // exactly as under `--sequencing-duplicate-detection off`.
+            self.tiles = None;
         }
         Ok(is_dup)
     }
