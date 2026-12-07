@@ -246,7 +246,8 @@ pub struct Args {
     /// `.duplicate-metrics.tsv` — one row per library, the run summary.
     ///
     /// `.sequencing-units.tsv` — one row per flowcell-and-lane, unless
-    /// `--sequencing-duplicate-detection off`.
+    /// `--sequencing-duplicate-detection off` or the split was skipped (see
+    /// `--read-name-format`).
     ///
     /// `.duplication-sampled.{tsv,pdf}` — the duplication ladder, always.
     ///
@@ -356,6 +357,11 @@ pub struct Args {
     ///
     /// The unit spans two fields because a tile number only identifies a place
     /// within one lane of one flowcell.
+    ///
+    /// If this option is not given and the first read pair's name does not fit the
+    /// illumina layout (e.g. reads renamed by SRA), the split is skipped with a
+    /// warning. A name that does not fit a format given here, or that stops
+    /// fitting partway through the input, fails the run.
     #[arg(long = "read-name-format", value_name = "FORMAT")]
     pub read_name_format: Option<ReadNameFormat>,
 
@@ -637,7 +643,7 @@ fn run(args: Args) -> Result<ExitCode> {
     // `bin_count`, which only exists once the bins are built.
     if args.sequencing_duplicate_detection {
         let spiller = TileSpiller::new(
-            args.read_name_format.clone().unwrap_or_default(),
+            args.read_name_format.clone(),
             processor.bin_count(),
             DEFAULT_SPILL_BUCKETS,
             args.tmp_dir.as_deref(),
@@ -785,7 +791,8 @@ fn run(args: Args) -> Result<ExitCode> {
 
     // The per-unit table is a different granularity (one flowcell-and-lane per
     // row), so it gets its own file beside the per-library one. `decomposition` is
-    // `Some` exactly when `--sequencing-duplicate-detection` is on.
+    // `Some` exactly when the split ran: `--sequencing-duplicate-detection` is on
+    // and the read names fit the format.
     if let Some(result) = decomposition.as_ref() {
         let sample = resolve_sample(&header, args.sample.as_deref());
         let rows = SequencingUnitMetrics::rows(&result.units, &stats, &sample);

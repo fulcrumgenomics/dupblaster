@@ -18,7 +18,9 @@
 //! between platforms in ways that can silently mis-parse rather than fail (the
 //! pre-CASAVA-1.8 Illumina layout puts a y coordinate where the modern one puts
 //! a tile), so auto-detection would risk producing a confident wrong number. A
-//! name the chosen format cannot parse is an error, not something to work around.
+//! name the format cannot parse is an error rather than something to work
+//! around, except that input the *default* format does not fit skips the split
+//! (see [`crate::tiles::TileSpiller::observe_pair`]).
 
 use std::str::FromStr;
 
@@ -80,8 +82,7 @@ pub enum ReadNameFormat {
 impl Default for ReadNameFormat {
     /// [`Self::ColonDelimited`] — the layout of every Illumina instrument since
     /// CASAVA 1.8, and of Element AVITI, so the overwhelmingly common case needs
-    /// no flag. A read name this layout cannot parse fails the run: see
-    /// [`Self::parse_error`], and `--sequencing-duplicate-detection off` for the way out.
+    /// no flag.
     fn default() -> Self {
         Self::ColonDelimited
     }
@@ -89,9 +90,8 @@ impl Default for ReadNameFormat {
 
 impl ReadNameFormat {
     /// Extract the imaging location from `name`, or `None` if `name` does not
-    /// fit this format. A `None` here is a hard error at the call site: the user
-    /// named the format, so a name that does not match means the wrong format
-    /// was chosen or the data is not what it claims to be.
+    /// fit this format; [`crate::tiles::TileSpiller::observe_pair`] decides
+    /// whether that fails the run.
     #[inline]
     pub(crate) fn extract<'a>(&self, name: &'a [u8]) -> Option<ImagingLocation<'a>> {
         match self {

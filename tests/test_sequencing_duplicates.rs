@@ -871,33 +871,41 @@ fn sequencing_duplicate_detection_off_turns_the_split_off() {
 }
 
 #[test]
-fn unparseable_read_names_fail_the_run_even_with_no_flags() {
-    // The split is on by default, so this is what a user of a platform without a
-    // preset meets first. It must fail rather than quietly drop the metric, and the
-    // message has to name both ways forward.
+fn unparseable_read_names_skip_the_split_with_a_warning_when_no_format_is_named() {
+    // The split is on by default, so this is what a user with renamed (SRA/ENA)
+    // reads meets first. The run must succeed as under `off`, and the warning has
+    // to quote the name and both ways forward.
     let env = TestEnv::new();
     let stats = env._tmp.path().join("metrics");
     let out = env._tmp.path().join("out.bam");
-    SamBuilder::new()
-        .sq("chr1", 1_000_000)
-        .rec_simple("SRR1234567.1", 99, "chr1", 100, "50M", "=", 200, 150)
-        .rec_simple("SRR1234567.1", 147, "chr1", 200, "50M", "=", 100, -150)
-        .write_to(&env.input);
+    let mut builder = SamBuilder::new().sq("chr1", 1_000_000);
+    for i in 1..=4 {
+        let name = format!("SRR1234567.{i}");
+        builder = builder
+            .rec_simple(&name, 99, "chr1", 100, "50M", "=", 200, 150)
+            .rec_simple(&name, 147, "chr1", 200, "50M", "=", 100, -150);
+    }
+    builder.write_to(&env.input);
     let result = run_default(&env.input, &stats, &out, &[]);
 
-    assert!(!result.status.success(), "must not silently skip the metric");
     let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(result.status.success(), "{stderr}");
     assert!(stderr.contains("SRR1234567.1"), "should quote the name: {stderr}");
     assert!(stderr.contains("--read-name-format"), "should offer the layout flag: {stderr}");
     assert!(
         stderr.contains("--sequencing-duplicate-detection off"),
         "should offer the opt-out: {stderr}"
     );
+    let row = parse_row(&summary(&stats));
+    assert_eq!(row["duplicate_pairs"], "3", "duplicates are still marked and counted");
+    assert_eq!(row["corrected_sequencing_duplicate_pairs"], "", "but not classified");
+    assert_eq!(row["library_duplicate_pairs"], "");
+    assert!(!units(&env._tmp.path().join("metrics")).exists());
 }
 
 #[test]
 fn the_split_can_be_skipped_on_a_platform_without_a_preset() {
-    // The escape hatch the failure above points at.
+    // The opt-out the warning above points at, which skips the split outright.
     let env = TestEnv::new();
     let stats = env._tmp.path().join("metrics");
     let out = env._tmp.path().join("out.bam");
