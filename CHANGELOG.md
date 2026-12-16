@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Read names that do not fit the default `illumina` layout, such as those rewritten by SRA/ENA (`SRR8145390.1`), no longer fail the run when `--read-name-format` is not given. dupblaster prints a warning naming the read and skips the sequencing/library split, as under `--sequencing-duplicate-detection off`. The run still fails if a read name does not fit a format you named explicitly, or if names fit the layout at first and later stop fitting.
+
 ## [0.3.1] - 2026-11-07
 
 ### Changed

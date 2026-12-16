@@ -227,7 +227,7 @@ The most common flags:
 | `--duplication-spectrum` | Takes `on` or `off`, default `off`: add the group-size histogram (η_k). Off because it is the one metric with a real memory cost, measured at +1.0 GB peak RSS. See [§ Complexity metrics](#complexity-metrics). |
 | `--sampling-interval <N>` | Snapshot cadence (in templates) for the duplication-sampled ladder. Default 1,000,000. |
 | `--sequencing-duplicate-detection` | Takes `on` or `off`, default `on`: split duplicates into sequencing (on-flowcell) and library components. It classifies duplicates rather than changing which reads are marked. See [§ Sequencing vs. library duplicates](#sequencing-vs-library-duplicates---sequencing-duplicate-detection). |
-| `--read-name-format <FORMAT>` | Read-name layout the split takes the sequencing unit and tile from: `illumina` (default), `element`, or `regex:PATTERN`. A name the layout cannot parse is a hard error. |
+| `--read-name-format <FORMAT>` | Read-name layout the split takes the sequencing unit and tile from: `illumina` (default), `element`, or `regex:PATTERN`. If this is not given and the first read pair's name does not fit `illumina`, the split is skipped with a warning; otherwise a name the layout cannot parse is a hard error. |
 
 Run `dupblaster --help` for the full list. The IO ring buffers
 (`--read-buffer-mb`, `--write-buffer-mb`), BGZF CRC verification
@@ -254,7 +254,7 @@ DuckDB.
 | `mapped_pairs` | Templates with both reads mapped. |
 | `unmapped_pairs` | Templates with both reads unmapped. |
 | `duplicate_pairs` | Mapped pairs marked duplicate. |
-| `raw_sequencing_duplicate_pairs` | Duplicate pairs made on the flowcell, uncorrected: `Σ (tile members − 1)` over duplicate groups. The per-sequencing-unit table sums to exactly this. Empty under `--sequencing-duplicate-detection off`, or when a library has no pairs or sits on a single tile. |
+| `raw_sequencing_duplicate_pairs` | Duplicate pairs made on the flowcell, uncorrected: `Σ (tile members − 1)` over duplicate groups. The per-sequencing-unit table sums to exactly this. Empty under `--sequencing-duplicate-detection off`, when the split was skipped because the read names do not fit the default layout (see [§ Choosing the format](#choosing-the-format)), or when a library has no pairs or sits on a single tile. |
 | `corrected_sequencing_duplicate_pairs` | The same count corrected for tiles that collide by chance. **This is the figure to use.** |
 | `library_duplicate_pairs` | The residual `duplicate_pairs − corrected_sequencing_duplicate_pairs`; the two sum exactly. Blank under the same conditions as the two columns above, since a residual of an unknown is unknown. |
 | `frac_duplicate_pairs` | `duplicate_pairs / mapped_pairs` — the pair-level rate, as distinct from the read-level `frac_duplicates`. |
@@ -356,9 +356,9 @@ Working from identity also handles coincidental duplicates with no special case,
 
 The layout defaults to `illumina`, and dupblaster never *guesses* beyond that — read-name formats differ between platforms in ways that **mis-parse rather than fail** (the pre-CASAVA-1.8 Illumina layout puts a y coordinate exactly where the modern one puts a tile), and a confident wrong number is worse than no number.
 
-**A read name the layout cannot parse is a hard error.** dupblaster will not quietly drop a metric that is switched on, so a platform without a preset needs one of two things from you: `--read-name-format regex:PATTERN` to describe its layout, or `--sequencing-duplicate-detection off` to skip the split. The error names both.
+**If you name no layout and the read names do not fit `illumina`, the split is skipped with a warning.** Duplicates are still marked and counted, but the sequencing and library columns are left blank and no `.sequencing-units.tsv` is written, exactly as under `--sequencing-duplicate-detection off`. Pass that flag to skip the split without the warning, or `--read-name-format regex:PATTERN` to describe the layout and get the metric. The warning names both. The decision is made on the name of the first pair with both ends mapped; single-end and orphan reads are not part of the split, so their names are never checked. Names that parse at first and then stop (two platforms' data merged) still fail the run, as does any name that does not fit a layout you named explicitly.
 
-That applies to MGI, Ultima, pre-CASAVA-1.8 Illumina, and anything whose names were rewritten (SRA accessions, for instance) — see [§ Upgrading](#upgrading-from-020).
+Names that do not fit `illumina` include those from MGI, Ultima and pre-CASAVA-1.8 Illumina, and any that were rewritten (SRA accessions, for instance) — see [§ Upgrading](#upgrading-from-020).
 
 | Value | Layout |
 |---|---|
@@ -370,7 +370,7 @@ The sequencing unit and tile are treated as **opaque tokens** and never parsed a
 
 ### When it can't be estimated
 
-The split is left **blank** rather than zero whenever it cannot mean anything, so a missing number is visibly a missing number rather than a measurement. That happens when `--sequencing-duplicate-detection off` was passed, when a library has no both-ends-mapped pairs, or when a library sits on a single tile.
+The split is left **blank** rather than zero whenever it cannot mean anything, so a missing number is visibly a missing number rather than a measurement. That happens when `--sequencing-duplicate-detection off` was passed, when the split was skipped because the read names do not fit the default layout, when a library has no both-ends-mapped pairs, or when a library sits on a single tile.
 
 That last case is worth understanding: with one tile, every duplicate is on "the" tile whether it was clustered or not, so nothing can be attributed. The per-sequencing-unit file's `tiles` column is what distinguishes it from the other reasons a cell is blank. A misconfigured `--read-name-format` shows up there too, as an implausible tile count — past a million distinct tiles dupblaster warns, and past 16,777,216 it fails.
 
@@ -417,9 +417,9 @@ The summary TSV is `<PREFIX>.duplicate-metrics.tsv` rather than the path given t
 Two further things changed because the split is on by default:
 
 1. **dupblaster writes temporary disk on every run** — 16 bytes per both-ends-mapped pair under `--tmp-dir` (`$TMPDIR` by default), so ~5 GB for a 30x human genome and ~50 GB at 300x. It does not try to predict the requirement, because with a streamed input it cannot know the shape of what is coming; a spill write that fails is a hard error rather than a silently dropped metric.
-2. **Read names that are not Illumina/Element-shaped now fail the run.** If your BAMs come from MGI or Ultima, predate CASAVA 1.8, or had their names rewritten (SRA accessions, simulated data), add `--sequencing-duplicate-detection off` — or describe the layout with `--read-name-format regex:PATTERN` to get the metric.
+2. **Read names that are not Illumina/Element-shaped get no sequencing/library split, and a warning.** If your BAMs come from MGI or Ultima, predate CASAVA 1.8, or had their names rewritten (SRA accessions, simulated data), add `--sequencing-duplicate-detection off` to skip the split without the warning — or describe the layout with `--read-name-format regex:PATTERN` to get the metric.
 
-Both are single-flag fixes; `--sequencing-duplicate-detection off` restores 0.2.0 behaviour for everything the split touches.
+`--sequencing-duplicate-detection off` avoids both, restoring 0.2.0 behaviour for everything the split touches.
 
 One change applies regardless of that flag: a run that aborts part-way now leaves its partial BAM **without** the BGZF EOF marker, so `samtools quickcheck` and other readers report it as truncated. Previously such a file looked complete while missing records.
 
